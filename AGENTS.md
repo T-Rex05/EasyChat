@@ -10,6 +10,7 @@
 - 存储 SQLite + 追加式迁移 `backend/platform/migrations/NNNN_*.sql`
 - 执行引擎唯一 Seam:`backend/runtime/contracts.py`;业务层禁止 import `backend/hermes` 内部
 - 工具身份唯一来源:`backend/shared/tool_context.py`(ContextVar);工具绝不接受模型传入的 user_id
+- superagent 检查点:`repo.advance_checkpoint(attempt_id, checkpoint, evidence=…)` 是唯一推进入口;`update_attempt` 拒绝直接写 `checkpoint`。
 
 ## 硬约束(违反即事故,没有例外)
 
@@ -17,7 +18,7 @@
 2. **迁移只追加**:已发布迁移不可修改;迁移 SQL 禁 `executescript`;时间文本统一 UTC ISO-8601。
 3. **事务体内禁外呼**:`db.transaction()` 体内禁止网络/LLM/SMTP 等外部调用。
 4. **能力开关默认关闭**:渠道凭证/模型密钥 AES-GCM 加密,密钥来自 `EASYCHAT_ENCRYPTION_SECRET`。
-5. **无人值守 fail-closed**:审批不过就是不过;不要为"让流程走通"放宽守卫。
+5. **无人值守 fail-closed**:审批不过就是不过;不要为"让流程走通"放宽守卫。需确认的命令包括内核标记的、越出会话工作区的、要求提权的;无人可问即拒绝,仅 Web run 在启用 `EASYCHAT_EXEC_APPROVAL_ENABLED` 后可由本人决议。文件读写同口径:read_file/write_file/patch/search_files 的路径越出工作区(写)或可信根与系统目录(读)同样先问,工作区内的符号链接按真实指向判定。
 
 ## 风险清单(protected paths)
 
@@ -45,6 +46,7 @@
 - **laziness-protocol**:最小改动,优先删除;不引入"过渡兼容态"。
 - **sequence-verifiable-units**:小步提交,每步以一项检查收尾,让评审者可以逐段验证。
 - **encode-lessons-in-structure**:教训固化到 lint/迁移校验/运行时检查,不是写更多散文。
+- **错误案例复盘**：定位到容易复发的缺陷、跨模块契约错误或架构边界误判时，可在 [错误案例集](docs/错误案例集.md) 补记。先查同因案例，有则更新；写清触发条件、根因、修复和可复验的证据。示例使用脱敏或合成数据。
 - **每句话带证据**:回复中每个论断同一句内给出证据或标注(实测/推断/猜测)。
 
 ## 验证命令
