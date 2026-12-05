@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 600.0
 MAX_VERIFY_COMMANDS = 10
+DEFAULT_TREE_TIMEOUT_SECONDS = 120.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,12 @@ class VerifyResult:
         lines = ["✅ " + c["name"] if c["exit_code"] == 0 else f"❌ {c['name']}（exit {c['exit_code']}）"
                  for c in self.commands]
         return "\n".join(lines)
+
+    def unverified_warning(self) -> str:
+        """配置了验证却没通过时的显式警示；用于仍按策略发布的草稿。"""
+        if self.configured and not self.passed:
+            return "⚠️ 验证未通过（按 allow_unverified_draft 策略发布草稿，本次提交未经有效验证）"
+        return ""
 
 
 def load_verify_commands(profile_json: str) -> list[VerifyCommand]:
@@ -167,3 +176,30 @@ def workspace_within(workspace: Path, expected: Path) -> bool:
         return Path(workspace).resolve() == Path(expected).resolve()
     except (OSError, WorkspaceError):
         return False
+
+
+async def working_tree_id(
+    run, *, workspace: Path, git_args: tuple[str, ...] = (),
+    env_extra: dict[str, str] | None = None, timeout: float = DEFAULT_TREE_TIMEOUT_SECONDS,
+) -> str:
+    """工作内容指纹：把当前工作树全部提交后得到的 tree 对象 id。
+
+    用临时索引（``GIT_INDEX_FILE``）执行 ``git add -A -- .`` + ``write-tree``：
+    - 不触碰仓库的真实索引和工作区；
+    - 遵守 .gitignore，包含未跟踪文件与删除；
+    - 控制端 ``git add -A && commit`` 之后再算一次应与它相等，不等即验证之后内容变了。
+    ``run`` 的签名与注入式 git runner 一致：(cwd, git_args, env_extra, timeout, *args)。
+    """
+    with tempfile.TemporaryDirectory(prefix="easychat-treeid-") as temp:
+        scoped = dict(env_extra or {})
+        scoped["GIT_INDEX_FILE"] = os.path.join(temp, "index")
+        tree_id = ""
+        for args in (("add", "-A", "--", "."), ("write-tree",)):
+            code, out, err = await run(workspace, git_args, scoped, timeout, *args)
+            if code != 0:
+                raise RuntimeError(f"git {' '.join(args)} 失败：{(err or out).strip()[:500]}")
+            if args[0] == "write-tree":
+                tree_id = out.strip()
+        if not tree_id:
+            raise RuntimeError("git write-tree 未返回 tree id")
+        return tree_id

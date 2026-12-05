@@ -11,7 +11,9 @@
 - 取消：cancel_requested 在每个 phase 边界生效；push 已发出后到达的取消
   记录 cancelled_after_publication 并完成对账（已发布动作以远端结果为准）；
 - 发布检查点按 prepared/coded/verified/push_intent/pushed/pr_intent/pr_created
-  推进；push 成功后崩溃 → 重试新 attempt 时按 remote 分支与已有 PR 对账复用；
+  推进，每次推进都写证据回执；verified 只在验证真正通过时记录，并绑定验证时的
+  工作内容指纹，控制端提交后内容不一致则拒绝发布；
+  push 成功后崩溃 → 重试新 attempt 时按 remote 分支与已有 PR 对账复用；
 - 凭证：git 远端无凭证 URL；token 只进 git 子进程环境（credential helper），
   不进 URL、.git/config、argv；所有错误文本出口脱敏；
 - 超时：git 子进程、验证命令、编码会话分别限时，超时回收进程树；
@@ -27,7 +29,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -71,7 +73,8 @@ from backend.modules.superagent.credentials import (
     parse_repo_url,
     sanitize_text,
 )
-from backend.modules.superagent.verification import load_verify_commands, run_verification
+from backend.modules.superagent.ledger_correction import LedgerCorrection, update_evidence_section
+from backend.modules.superagent.verification import load_verify_commands, run_verification, working_tree_id
 from backend.modules.superagent.workspaces import workspace_key, workspace_path
 from backend.platform.sqlite import utc_now_iso
 
@@ -112,6 +115,7 @@ class _PublishContext:
     workspace: Path
     branch: str
     base_branch: str
+    comparison_ref: str
     token: str
     git_args: tuple[str, str]
     env_extra: dict[str, str]
@@ -271,9 +275,16 @@ class SuperagentWorker:
 
         # ---- preparing ----
         self._enter_phase(task, attempt, PHASE_PREPARING)
-        base_sha = await self._prepare_workspace(task, workspace, git_args, env_extra)
-        self.service.repo.update_task_fields(task.task_id, base_sha=base_sha)
-        self.service.repo.update_attempt(attempt.attempt_id, checkpoint=CK_PREPARED, head_sha=base_sha)
+        if task.pr_number:
+            await self._open_task_pr(task, ref, token)
+        base_sha, comparison_ref = await self._prepare_workspace(task, attempt, workspace, git_args, env_extra)
+        original_sha = (task.base_sha or base_sha) if task.ledger_replay_month else base_sha
+        self.service.repo.update_task_fields(task.task_id, base_sha=original_sha)
+        self.service.repo.advance_checkpoint(
+            attempt.attempt_id, CK_PREPARED, head_sha=base_sha,
+            evidence={"base_sha": base_sha, "comparison_ref": comparison_ref,
+                      "workspace_key": workspace_key(ref, task.task_id)},
+        )
         self.service.append_event(task.task_id, "progress", f"工作区就绪；base {base_sha[:10]}")
 
         # 缺凭证：公开 clone 已完成，push 需要凭证 → blocked（方案 §6 预检语义）
@@ -283,9 +294,27 @@ class SuperagentWorker:
                 "未配置 GitHub 凭证，无法推送分支；请在配置中保存 token 后重试",
             )
 
+        correction = None
+        if task.ledger_replay_month:
+            baseline = await self._replay_commit(task, attempt, workspace, original_sha, "baseline")
+            correction = LedgerCorrection(original_sha, baseline)
+            if correction.target["passed"]:
+                correction.record(self.service.acceptance, task_id=task.task_id, attempt_id=attempt.attempt_id)
+                await self._block(
+                    task, attempt, "ledger_not_reproduced",
+                    "原版已正确导出目标月份的合成账单，未复现月份边界问题。请核对验收记录；其他问题可用 /开发 附上复现步骤。",
+                    original_sha, str(self._verify_artifacts_dir(task, attempt)),
+                )
+                return
+
         # ---- coding ----
         self._enter_phase(task, attempt, PHASE_CODING)
         request = self._runner_request(task, attempt, ref, workspace)
+        if correction:
+            request = replace(
+                request, requirement=task.title,
+                context_extra="\n".join(filter(None, (request.context_extra, correction.coding_context()))),
+            )
         self.service.repo.update_attempt(attempt.attempt_id, run_id=request.run_id)
         self.service.repo.update_task_fields(task.task_id, run_id=request.run_id)
         await self.runner.prepare(request)
@@ -299,7 +328,13 @@ class SuperagentWorker:
         if not outcome.completed:
             # P0 门禁：流意外结束不是完成
             raise RuntimeError(f"编码会话未正常完成：{outcome.error or '执行流提前结束'}")
-        self.service.repo.update_attempt(attempt.attempt_id, checkpoint=CK_CODED)
+        coded_head = (await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
+                                      "rev-parse", "HEAD"))[1].strip()
+        self.service.repo.advance_checkpoint(
+            attempt.attempt_id, CK_CODED, head_sha=coded_head,
+            evidence={"run_id": request.run_id, "completed": True,
+                      "tool_steps": len(outcome.progress_events), "head_sha": coded_head},
+        )
         for item in outcome.progress_events[-5:]:
             self.service.append_event(
                 task.task_id, "progress",
@@ -326,8 +361,6 @@ class SuperagentWorker:
 
         # ---- verifying ----
         self._enter_phase(task, attempt, PHASE_VERIFYING)
-        coded_head = (await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
-                                      "rev-parse", "HEAD"))[1].strip()
         verify_result = await run_verification(
             commands=verify_commands, workspace=workspace,
             artifacts_dir=self._verify_artifacts_dir(task, attempt),
@@ -338,16 +371,26 @@ class SuperagentWorker:
                                              "rev-parse", "HEAD"))[1].strip()
         if head_after_verify != coded_head:
             raise RuntimeError("验证阶段改变了 HEAD（验证命令不得提交代码），拒绝发布")
-        if verify_result.configured:
-            self.service.repo.update_attempt(attempt.attempt_id, checkpoint=CK_VERIFIED)
-            self.service.append_event(
-                task.task_id, "progress",
-                "验证通过" if verify_result.passed else f"验证未通过：{verify_result.failure_reason}",
+        verified_tree = ""
+        if verify_result.passed:
+            # 只有验证真正通过才记 verified；回执同时绑定「验证时的提交」与「验证时的工作内容」
+            verified_tree = await self._working_tree(workspace, git_args, env_extra)
+            self.service.repo.advance_checkpoint(
+                attempt.attempt_id, CK_VERIFIED, head_sha=coded_head,
+                evidence={"kind": "commands", "head_sha": coded_head, "tree_sha": verified_tree,
+                          "commands": verify_result.commands,
+                          "artifacts_dir": verify_result.artifacts_dir},
             )
-        else:
-            self.service.append_event(task.task_id, "progress", "未配置验证命令")
-        if (verify_result.configured and not verify_result.passed
-                and not settings.allow_unverified_draft):
+        self.service.append_event(
+            task.task_id, "progress",
+            "验证通过" if verify_result.passed else (
+                f"验证未通过：{verify_result.failure_reason}" if verify_result.configured
+                else "未配置验证命令"),
+        )
+        verification_required = verify_result.configured if correction else not settings.allow_unverified_draft
+        if not verify_result.passed and verification_required:
+            if correction:
+                correction.record(self.service.acceptance, task_id=task.task_id, attempt_id=attempt.attempt_id)
             await self._block(
                 task, attempt, "verification_failed",
                 f"验证门禁未通过：{verify_result.failure_reason}",
@@ -361,17 +404,38 @@ class SuperagentWorker:
         self._check_owner_permission(task, "superagent.create", "发布")
         plan = _PublishContext(
             ref=ref, workspace=workspace, branch=task.branch,
-            base_branch=task.base_branch_snapshot, token=token,
+            base_branch=task.base_branch_snapshot, comparison_ref=comparison_ref, token=token,
             git_args=git_args, env_extra=env_extra,
         )
-        await self._publish(task, attempt, plan, outcome, verify_result)
+        await self._publish(task, attempt, plan, outcome, verify_result, correction,
+                            verified_tree=verified_tree)
+
+    async def _replay_commit(self, task: SuperagentTask, attempt: TaskAttempt, workspace: Path,
+                             sha: str, stage: str) -> dict:
+        from backend.modules.superagent.ledger_replay import run_ledger_replay
+
+        artifacts = self._verify_artifacts_dir(task, attempt) / "assets" / stage
+        try:
+            with tempfile.TemporaryDirectory(prefix="easychat-replay-") as temp:
+                checkout = Path(temp) / "tree"
+                await self._git(workspace, GIT_DEFAULT_TIMEOUT, (), {}, "worktree", "add", "--detach", str(checkout), sha)
+                try:
+                    result = await run_ledger_replay(
+                        workspace=checkout, month=task.ledger_replay_month, artifacts_dir=artifacts,
+                    )
+                finally:
+                    await self._git(workspace, GIT_DEFAULT_TIMEOUT, (), {}, "worktree", "remove", "--force", str(checkout))
+        except (OSError, RuntimeError) as exc:
+            raise _TaskBlockedError("ledger_replay_unavailable", f"{stage} 合成月报回放无法完成：{exc}") from exc
+        self._assert_live(task.task_id, attempt)
+        return result
 
     # ---- preparing：无凭证 remote + credential helper ------------------------------
 
     async def _prepare_workspace(
-        self, task: SuperagentTask, workspace: Path,
+        self, task: SuperagentTask, attempt: TaskAttempt, workspace: Path,
         git_args: tuple[str, str], env_extra: dict[str, str],
-    ) -> str:
+    ) -> tuple[str, str]:
         ref = parse_repo_url(task.repo_url_snapshot)
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         if not (workspace / ".git").exists():
@@ -387,18 +451,43 @@ class SuperagentWorker:
                         "remote", "set-url", "origin", ref.origin_url)
         await self._git(workspace, GIT_FETCH_TIMEOUT, git_args, env_extra,
                         "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*", "--prune", "--force")
+        base_ref = f"origin/{task.base_branch_snapshot}"
+        remote_branch = f"refs/remotes/origin/{task.branch}"
+        start_ref = base_ref
+        if task.pr_number:
+            start_ref = remote_branch
+        elif attempt.attempt_no > 1:
+            # 上轮可能在 push 成功后、记录 PR 前中断；从已发布的工作继续。
+            _, refs = await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
+                                      "for-each-ref", "--format=%(refname)", remote_branch)
+            if remote_branch in refs.splitlines():
+                start_ref = remote_branch
         await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
-                        "checkout", "-f", "-B", task.branch, f"origin/{task.base_branch_snapshot}")
+                        "checkout", "-f", "-B", task.branch, start_ref)
         await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra, "clean", "-fd")
         base_sha = await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
                                    "rev-parse", "HEAD")
-        return base_sha[1].strip()
+        start_sha = base_sha[1].strip()
+        # 首次交付或返工只比较本轮增量。恢复已推送但未建 PR 的任务时，
+        # 原分支上的改动也需要交付，即便本轮没有修改文件。
+        return start_sha, base_ref if start_ref == remote_branch and not task.pr_number else start_sha
+
+    async def _open_task_pr(self, task: SuperagentTask, ref: Any, token: str) -> gh.PullRequest:
+        if not token:
+            raise _TaskBlockedError("missing_credentials", "缺少 GitHub 凭证，无法确认原 PR 状态")
+        pr = await self._pr_client(token).find_pr_for_head(
+            ref=ref, head_branch=task.branch, base_branch=task.base_branch_snapshot,
+        )
+        if pr is None or pr.number != task.pr_number or pr.merged or pr.state != "open":
+            raise _TaskBlockedError("pr_unavailable", "原 PR 已合并、关闭或不可用，返工已停止")
+        return pr
 
     # ---- publishing：checkpoint + 对账复用 + Draft PR -------------------------------
 
     async def _publish(
         self, task: SuperagentTask, attempt: TaskAttempt, plan: _PublishContext,
-        outcome: Any, verify_result: Any,
+        outcome: Any, verify_result: Any, correction: LedgerCorrection | None = None,
+        *, verified_tree: str = "",
     ) -> None:
         workspace = plan.workspace
         git_args, env_extra = plan.git_args, plan.env_extra
@@ -406,11 +495,10 @@ class SuperagentWorker:
         status_out = await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
                                      "status", "--porcelain")
         working_changes = bool(status_out[1].strip())
-        base_sha = str(task.base_sha or "")
         diff_out = await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
-                                   "diff", "--stat", f"{base_sha}...HEAD")
+                                   "diff", "--stat", f"{plan.comparison_ref}...HEAD")
         committed_changes = bool(diff_out[1].strip())
-        if not working_changes and not committed_changes:
+        if not working_changes and not committed_changes and not correction:
             summary = (outcome.final_response or "").strip()[:SUMMARY_MAX_CHARS]
             self._transition_terminal(
                 task, attempt, to_status=TASK_SUCCEEDED,
@@ -434,51 +522,121 @@ class SuperagentWorker:
         head_sha = (await self._git(workspace, GIT_DEFAULT_TIMEOUT, git_args, env_extra,
                                     "rev-parse", "HEAD"))[1].strip()
         self.service.repo.update_attempt(attempt.attempt_id, head_sha=head_sha)
+        if verified_tree:
+            # 发布的内容必须等于验证通过时的内容：验证之后工作区再有任何变化都拒绝发布。
+            # 此时即使有本地提交也没有推送；重试时 _prepare_workspace 会强制回到起始提交。
+            published_tree = await self._working_tree(workspace, git_args, env_extra)
+            if published_tree != verified_tree:
+                await self._block(
+                    task, attempt, "content_changed_after_verification",
+                    "验证通过后工作区内容发生了变化，拒绝发布未经同一验证的提交。请重试任务。",
+                    head_sha=head_sha, verification_ref=verify_result.artifacts_dir,
+                )
+                return
+
+        replay_section = ""
+        if correction:
+            if task.pr_number and not (working_changes or committed_changes):
+                reports = self.service.repo.reports_for_task(task.task_id)
+                last_ready = next((report for report in reports if report.kind == REPORT_READY), None)
+                if last_ready and last_ready.head_sha == head_sha:
+                    await self._block(task, attempt, "ledger_rework_unchanged",
+                                      "本轮返工没有新增变更，原 PR 和上一轮验收仍可查看。", head_sha)
+                    return
+            try:
+                candidate = await self._replay_commit(task, attempt, workspace, head_sha, "candidate")
+            except _TaskBlockedError as exc:
+                correction.record(self.service.acceptance, task_id=task.task_id, attempt_id=attempt.attempt_id)
+                await self._block(task, attempt, exc.code, exc.reason, head_sha)
+                return
+            correction.record(self.service.acceptance, task_id=task.task_id, attempt_id=attempt.attempt_id,
+                              candidate=candidate, candidate_sha=head_sha)
+            if not candidate["passed"]:
+                failed = "、".join(c["id"] for c in candidate["cases"] if not c["passed"])
+                await self._block(task, attempt, "ledger_replay_failed", f"月报 CSV 验收未通过：{failed}",
+                                  head_sha, verify_result.artifacts_dir)
+                return
+            replay_section = correction.pr_section(candidate, head_sha)
+            self.service.repo.advance_checkpoint(
+                attempt.attempt_id, CK_VERIFIED, head_sha=head_sha,
+                evidence={"kind": "ledger_replay", "head_sha": head_sha,
+                          "baseline_passed": correction.target.get("passed"),
+                          "candidate_passed": candidate.get("passed"),
+                          "cases": [{"id": case.get("id"), "passed": case.get("passed")}
+                                    for case in candidate.get("cases", [])]},
+            )
 
         # 3) publish intent 先落库（崩溃后恢复方知道 push 可能已发生）
-        self.service.repo.update_attempt(attempt.attempt_id, checkpoint=CK_PUSH_INTENT)
+        original_pr = await self._open_task_pr(task, plan.ref, plan.token) if task.pr_number else None
+        self._assert_live(task.task_id, attempt)
+        self._check_owner_permission(task, "superagent.create", "发布")
+        self.service.repo.advance_checkpoint(
+            attempt.attempt_id, CK_PUSH_INTENT, head_sha=head_sha,
+            evidence={"head_sha": head_sha, "branch": plan.branch, "base_branch": plan.base_branch},
+        )
         # 4) push（无凭证 remote + credential helper）
         await self._git(workspace, GIT_PUSH_TIMEOUT, git_args, env_extra,
                         "push", "origin", f"refs/heads/{plan.branch}:refs/heads/{plan.branch}")
-        self.service.repo.update_attempt(
-            attempt.attempt_id, checkpoint=CK_PUSHED, remote_head_sha=head_sha,
+        self.service.repo.advance_checkpoint(
+            attempt.attempt_id, CK_PUSHED, head_sha=head_sha, remote_head_sha=head_sha,
+            evidence={"head_sha": head_sha, "remote_head_sha": head_sha, "branch": plan.branch},
         )
         self.service.append_event(task.task_id, "progress", f"分支已推送（{head_sha[:10]}）")
         # push 已发出：此后到达的取消不再撤销，记录竞态并完成对账
         self._assert_live(task.task_id, attempt, published_checkpoints=frozenset({CK_PUSHED}))
 
         # 5) PR：先查后建（复用远端已知结果；重试/崩溃恢复安全）
-        self.service.repo.update_attempt(attempt.attempt_id, checkpoint=CK_PR_INTENT)
+        self.service.repo.advance_checkpoint(
+            attempt.attempt_id, CK_PR_INTENT, head_sha=head_sha,
+            evidence={"head_sha": head_sha, "branch": plan.branch, "base_branch": plan.base_branch,
+                      "existing_pr": original_pr.number if original_pr is not None else None},
+        )
         client = self._pr_client(plan.token)
-        existing = None
-        try:
+        existing = original_pr
+        if original_pr is not None and replay_section:
+            # push 期间维护者可能改了目标分支/关闭了 PR，不能再按新任务创建替代 PR。
+            existing = await self._open_task_pr(task, plan.ref, plan.token)
+        elif existing is None:
             existing = await client.find_pr_for_head(
                 ref=plan.ref, head_branch=plan.branch, base_branch=plan.base_branch,
             )
-        except Exception as exc:  # noqa: BLE001  查询失败继续尝试创建（创建端同样可对账）
-            logger.warning("查询已有 PR 失败：%s", sanitize_text(str(exc), tokens=(plan.token,)))
         if existing is not None:
             pr = existing
-            pr_state = "merged" if pr.merged else (pr.state or "open")
+            if replay_section and pr.state == "open":
+                new_body = update_evidence_section(pr.body, replay_section)
+                if new_body != pr.body:
+                    await client.update_body(ref=plan.ref, number=pr.number, body=new_body)
+            pr_state = ("merged" if pr.merged else
+                        "draft" if pr.draft and pr.state == "open" else pr.state or "open")
             self.service.append_event(task.task_id, "reconciled", f"复用已有 PR #{pr.number}")
         else:
             pr = await client.create_draft_pr(
                 ref=plan.ref, title=task.title, head=plan.branch,
-                base=plan.base_branch, body=self._pr_body(task, attempt, outcome, verify_result, head_sha),
+                base=plan.base_branch, body=(f"{replay_section}\n\nEasyChat-Superagent-Task: {task.task_id}"
+                                            if replay_section else self._pr_body(task, attempt, outcome, verify_result, head_sha)),
             )
             pr_state = "draft"
-        self.service.repo.update_attempt(
-            attempt.attempt_id, checkpoint=CK_PR_CREATED,
-            pr_number=pr.number, pr_url=pr.html_url,
+        self.service.repo.advance_checkpoint(
+            attempt.attempt_id, CK_PR_CREATED, pr_number=pr.number, pr_url=pr.html_url,
+            head_sha=head_sha,
+            evidence={"head_sha": head_sha, "pr_number": pr.number, "pr_url": pr.html_url,
+                      "pr_state": pr_state},
         )
-        summary = (outcome.final_response or "").strip()[:SUMMARY_MAX_CHARS]
+        summary = (f"合成月报 CSV 与预期的逐笔明细、收支及净额一致（{len(candidate['cases'])} 个样本）。"
+                   if correction else (outcome.final_response or "").strip()[:SUMMARY_MAX_CHARS])
         verify_note = (verify_result.summary_text() if verify_result.configured
                        else "⚠️ 未配置验证命令（未经控制端验证）")
+        if verify_result.unverified_warning():
+            verify_note = f"{verify_result.unverified_warning()}\n{verify_note}"
+        if correction:
+            verify_note = "月报产物回放通过" + (f"\n{verify_result.summary_text()}" if verify_result.configured else "")
         notify_text = (
             f"✅ 编码任务完成：{task.title}\n"
             f"分支：{plan.branch}\nDraft PR：{pr.html_url}\n"
             f"验证：{verify_note}\n\n{summary}"
         )
+        if pr_state in ("draft", "open"):
+            notify_text += f"\n\n需要继续修改可回复：/返工 {task.task_id[-6:]} <修改意见>"
         if self._task_cancel_requested(task.task_id):
             self.service.append_event(
                 task.task_id, EVENT_CANCELLED_AFTER_PUBLICATION,
@@ -511,6 +669,10 @@ class SuperagentWorker:
     ) -> bool:
         """终态/等待态迁移 + 报告 + 回执入队，同一事务；迟到 attempt 直接放弃。"""
         db = self.service.repo.db
+        if not verification_ref and task.ledger_replay_month:
+            artifacts = self._verify_artifacts_dir(task, attempt)
+            if artifacts.is_dir():
+                verification_ref = str(artifacts)
         allowed_from = (TASK_RUNNING, TASK_CANCEL_REQUESTED)
         sets = ["status=?", "phase=''", "version=version+1", "updated_at=?"]
         params: list[Any] = [to_status, utc_now_iso()]
@@ -688,6 +850,19 @@ class SuperagentWorker:
             raise RuntimeError(f"git {' '.join(args[:2])} 失败：{message}")
         return code, out
 
+    async def _working_tree(self, workspace: Path, git_args: tuple[str, str],
+                            env_extra: dict[str, str]) -> str:
+        """工作内容指纹；与 _git 走同一个 git runner（测试可注入 FakeGit）。"""
+        if self._git_runner is not None:
+            run = self._git_runner
+        else:
+            async def _default_runner(cwd, git_args_, env_extra_, timeout_, *args):
+                return await _run_git(cwd, timeout_, git_args_, env_extra_, *args)
+
+            run = _default_runner
+        return await working_tree_id(run, workspace=workspace, git_args=git_args,
+                                     env_extra=env_extra)
+
     def _pr_client(self, token: str) -> gh.PRClient:
         if self._pr_client_factory is not None:
             return self._pr_client_factory(token)
@@ -714,10 +889,9 @@ class SuperagentWorker:
         from backend.modules.superagent.runner import RunnerRequest
 
         principal = self.service.access.snapshot_principal(task.owner_id)
-        inputs = self.service.repo.unconsumed_inputs(task.task_id)
-        consumed = self.service.repo.mark_inputs_consumed(task.task_id, attempt.attempt_id)
-        if consumed:
-            self.service.append_event(task.task_id, "progress", f"已纳入 {consumed} 条补充输入")
+        inputs = self.service.repo.take_attempt_inputs(task.task_id, attempt.attempt_id)
+        if inputs:
+            self.service.append_event(task.task_id, "progress", f"已纳入 {len(inputs)} 条补充输入")
         return RunnerRequest(
             task_id=task.task_id,
             run_id=f"run_{attempt.attempt_id.split('_', 1)[-1]}",  # attempt 唯一派生
@@ -728,7 +902,10 @@ class SuperagentWorker:
             branch=task.branch,
             base_branch=task.base_branch_snapshot,
             requirement=task.requirement,
-            extra_inputs=tuple(i.text for i in inputs),
+            extra_inputs=tuple(i.text for i in inputs if not (
+                task.ledger_replay_month and task.source_event_id
+                and i.source == task.source and i.external_event_id == task.source_event_id
+            )),
             context_extra=task.context_extra,
             timezone=self._timezone,
         )
@@ -737,8 +914,11 @@ class SuperagentWorker:
                  verify_result: Any, head_sha: str) -> str:
         parts = ["## 需求", "", task.requirement[:4000], ""]
         parts += ["## 代理摘要", "", (outcome.final_response or "").strip()[:2000] or "（无）", ""]
-        parts += ["## 验证", "", (verify_result.summary_text() if verify_result.configured
-                                 else "⚠️ 仓库未配置验证命令，本次 Draft PR 未经控制端验证"), ""]
+        verification = (verify_result.summary_text() if verify_result.configured
+                        else "⚠️ 仓库未配置验证命令，本次 Draft PR 未经控制端验证")
+        if verify_result.unverified_warning():
+            verification = f"{verify_result.unverified_warning()}\n{verification}"
+        parts += ["## 验证", "", verification, ""]
         parts += ["## 执行信息", "",
                   f"- 任务：{task.task_id}",
                   f"- attempt：#{attempt.attempt_no}",
@@ -792,6 +972,7 @@ async def _run_git(
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd) if cwd is not None else None,
+            env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             # POSIX:独立进程组,超时回收对整组发信号,git 派生的孙进程随组终止。

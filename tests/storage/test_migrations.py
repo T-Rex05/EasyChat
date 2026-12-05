@@ -49,6 +49,7 @@ def test_all_core_tables_present(tmp_path):
         "sessions", "runs", "conversations", "attachments",
         "llm_calls", "daily_user_stats", "model_configs",
         "app_settings", "jobs",
+        "superagent_receipts",
     }
     conn = db.connect()
     actual = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}

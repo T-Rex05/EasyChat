@@ -175,6 +175,7 @@ class SuperagentTask:
     pr_state: str = ""
     outcome: str = ""
     auto_fix_rounds: int = 0  # 已消耗的自动修复轮次（预算=auto_fix_max_rounds）
+    ledger_replay_month: str = ""
 
     @property
     def legacy_config_unknown(self) -> bool:
@@ -205,6 +206,24 @@ class TaskAttempt:
     finished_at: str
     error_code: str
     error_summary: str
+
+
+# 单条检查点回执的证据上限（规范化 JSON 的字符数）；超出说明证据里塞了不该有的东西
+RECEIPT_EVIDENCE_MAX_CHARS = 16000
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointReceipt:
+    """检查点证据回执：推进检查点时同事务落库的内容寻址证据。"""
+
+    receipt_id: int
+    task_id: str
+    attempt_id: str
+    checkpoint: str
+    evidence_sha256: str      # evidence_json 的 SHA-256（十六进制）
+    evidence_json: str        # 规范化 JSON：键排序 + 紧凑分隔符 + 非 ASCII 原样
+    head_sha: str
+    created_at: str
 
 
 @dataclass(frozen=True, slots=True)

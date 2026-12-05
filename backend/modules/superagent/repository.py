@@ -9,13 +9,17 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 from typing import Any
 
 from backend.modules.superagent.contracts import (
     ATTEMPT_RUNNING,
     CHECKPOINT_ORDER,
+    CheckpointReceipt,
     MAX_EVENTS_PER_TASK,
+    RECEIPT_EVIDENCE_MAX_CHARS,
     TASK_AWAITING_REVIEW,
     TASK_QUEUED,
     TASK_RUNNING,
@@ -27,6 +31,7 @@ from backend.modules.superagent.contracts import (
     TaskReport,
 )
 from backend.platform.sqlite import Database, utc_now_iso
+from backend.shared.errors import ConflictError, InvalidInputError
 from backend.shared.identifiers import (
     new_superagent_attempt_id,
     new_superagent_input_id,
@@ -75,6 +80,7 @@ def _task(row: Any) -> SuperagentTask:
         pr_state=str(d.get("pr_state") or ""),
         outcome=str(d.get("outcome") or ""),
         auto_fix_rounds=int(d.get("auto_fix_rounds") or 0),
+        ledger_replay_month=d["ledger_replay_month"],
     )
 
 
@@ -100,6 +106,19 @@ def _attempt(row: Any) -> TaskAttempt:
         error_summary=str(d["error_summary"] or ""),
     )
 
+
+def _receipt(row: Any) -> CheckpointReceipt:
+    d = dict(row)
+    return CheckpointReceipt(
+        receipt_id=int(d["id"]),
+        task_id=str(d["task_id"] or ""),
+        attempt_id=str(d["attempt_id"]),
+        checkpoint=str(d["checkpoint"]),
+        evidence_sha256=str(d["evidence_sha256"]),
+        evidence_json=str(d["evidence_json"]),
+        head_sha=str(d["head_sha"] or ""),
+        created_at=str(d["created_at"]),
+    )
 
 def _input(row: Any) -> TaskInput:
     d = dict(row)
@@ -139,7 +158,7 @@ _TASK_FIELD_WHITELIST = frozenset({
 })
 
 _ATTEMPT_FIELD_WHITELIST = frozenset({
-    "state", "checkpoint", "head_sha", "remote_head_sha", "pr_number",
+    "state", "head_sha", "remote_head_sha", "pr_number",
     "pr_url", "run_id", "session_id", "workspace_key", "heartbeat_at",
     "finished_at", "error_code", "error_summary",
 })
@@ -247,17 +266,22 @@ class SuperagentRepository:
         settings_revision: str = "", policy_revision: int = 0,
         source_event_id: str = "", source_channel_account_id: str = "",
         source_chat_id: str = "", source_ref: str = "", source_kind: str = "",
+        ledger_replay_month: str = "",
     ) -> SuperagentTask:
         task_id = new_superagent_task_id()
         now = utc_now_iso()
         with self.db.transaction() as conn:
+            if source_event_id:
+                existing = self._created_for_event(conn, owner_id, source, source_event_id)
+                if existing is not None:
+                    return existing
             conn.execute(
                 "INSERT INTO superagent_tasks(id, owner_id, title, requirement, context_extra, "
                 "source, session_id, status, branch, created_at, updated_at, "
                 "repo_url_snapshot, base_branch_snapshot, settings_revision, policy_revision, "
                 "source_event_id, source_channel_account_id, source_chat_id, source_ref, source_kind, "
-                "version) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+                "ledger_replay_month, version) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
                 (
                     task_id, int(owner_id), title.strip(), requirement.strip(),
                     context_extra.strip(), source, session_id, TASK_QUEUED,
@@ -265,7 +289,7 @@ class SuperagentRepository:
                     repo_url_snapshot, base_branch_snapshot, settings_revision,
                     int(policy_revision),
                     source_event_id, source_channel_account_id, source_chat_id,
-                    source_ref, source_kind,
+                    source_ref, source_kind, ledger_replay_month,
                 ),
             )
             conn.execute(
@@ -296,66 +320,87 @@ class SuperagentRepository:
             conn.close()
         return _task(row) if row else None
 
-    def list_for_owner(
-        self, owner_id: int, limit: int = 50, *,
-        cursor_created_at: str = "", cursor_id: str = "",
-    ) -> list[SuperagentTask]:
-        conn = self.db.connect()
-        try:
-            if cursor_created_at:
-                rows = conn.execute(
-                    "SELECT * FROM superagent_tasks WHERE owner_id=? AND status<>? "
-                    "AND (created_at < ? OR (created_at = ? AND id < ?)) "
-                    "ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (int(owner_id), "cancelled_hidden", cursor_created_at, cursor_created_at,
-                     cursor_id, int(limit)),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM superagent_tasks WHERE owner_id=? AND status<>? "
-                    "ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (int(owner_id), "cancelled_hidden", int(limit)),
-                ).fetchall()
-        finally:
-            conn.close()
-        return [_task(r) for r in rows]
-
-    def list_all(
-        self, limit: int = 100, *,
-        cursor_created_at: str = "", cursor_id: str = "",
-    ) -> list[SuperagentTask]:
-        conn = self.db.connect()
-        try:
-            if cursor_created_at:
-                rows = conn.execute(
-                    "SELECT * FROM superagent_tasks "
-                    "WHERE (created_at < ? OR (created_at = ? AND id < ?)) "
-                    "ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (cursor_created_at, cursor_created_at, cursor_id, int(limit)),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM superagent_tasks ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
-        finally:
-            conn.close()
-        return [_task(r) for r in rows]
-
-    def find_task_by_source_event(self, source: str, external_event_id: str) -> SuperagentTask | None:
-        """幂等受理查询：同一 (source, external_event_id) 已存在时返回其任务。"""
-        if not external_event_id:
-            return None
+    def task_for_pr(self, origin: str, number: int) -> SuperagentTask | None:
         conn = self.db.connect()
         try:
             row = conn.execute(
-                "SELECT t.* FROM superagent_inputs i JOIN superagent_tasks t ON t.id=i.task_id "
-                "WHERE i.source=? AND i.external_event_id=? LIMIT 1",
-                (source, external_event_id),
+                "SELECT * FROM superagent_tasks WHERE repo_url_snapshot=? COLLATE NOCASE AND pr_number=?",
+                (origin, number),
             ).fetchone()
+            return _task(row) if row else None
         finally:
             conn.close()
-        return _task(row) if row else None
+
+    def list_for_owner(
+        self, owner_id: int, limit: int = 50, *,
+        cursor_created_at: str = "", cursor_id: str = "", status: str = "",
+    ) -> list[SuperagentTask]:
+        return self._list_tasks(
+            limit, owner_id=owner_id, status=status, exclude_hidden=True,
+            cursor_created_at=cursor_created_at, cursor_id=cursor_id,
+        )
+
+    def list_all(
+        self, limit: int = 100, *,
+        cursor_created_at: str = "", cursor_id: str = "", owner_id: int | None = None, status: str = "",
+    ) -> list[SuperagentTask]:
+        return self._list_tasks(
+            limit, owner_id=owner_id, status=status, exclude_hidden=False,
+            cursor_created_at=cursor_created_at, cursor_id=cursor_id,
+        )
+
+    def _list_tasks(
+        self, limit: int, *, owner_id: int | None, status: str, exclude_hidden: bool,
+        cursor_created_at: str, cursor_id: str,
+    ) -> list[SuperagentTask]:
+        conditions: list[str] = []
+        parameters: list[str | int] = []
+        if owner_id is not None:
+            conditions.append("owner_id = ?")
+            parameters.append(int(owner_id))
+        if exclude_hidden:
+            conditions.append("status <> ?")
+            parameters.append("cancelled_hidden")
+        if status:
+            conditions.append("status = ?")
+            parameters.append(status)
+        if cursor_created_at:
+            conditions.append("(created_at < ? OR (created_at = ? AND id < ?))")
+            parameters.extend((cursor_created_at, cursor_created_at, cursor_id))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        conn = self.db.connect()
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM superagent_tasks{where} ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*parameters, int(limit)),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [_task(r) for r in rows]
+
+    def find_task_by_source_event(
+        self, owner_id: int, source: str, external_event_id: str,
+    ) -> SuperagentTask | None:
+        conn = self.db.connect()
+        try:
+            return self._created_for_event(conn, owner_id, source, external_event_id)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _created_for_event(
+        conn: sqlite3.Connection, owner_id: int, source: str, external_event_id: str,
+    ) -> SuperagentTask | None:
+        row = conn.execute(
+            "SELECT t.* FROM superagent_inputs i JOIN superagent_tasks t ON t.id=i.task_id "
+            "WHERE i.source=? AND i.external_event_id=?", (source, external_event_id),
+        ).fetchone()
+        if row is None:
+            return None
+        if (row["owner_id"] != owner_id or row["source_event_id"] != external_event_id
+                or row["source"] != source):
+            raise ConflictError("该请求标识已被使用")
+        return _task(row)
 
     # ---- CAS 状态迁移（事件同事务） -----------------------------------------------
 
@@ -432,16 +477,17 @@ class SuperagentRepository:
             if row is None:
                 return None
             task_id = str(row["id"])
-            attempt_no = int(conn.execute(
-                "SELECT count(*) AS c FROM superagent_attempts WHERE task_id=?",
-                (task_id,),
-            ).fetchone()["c"]) + 1
+            previous_no = conn.execute(
+                "SELECT MAX(attempt_no) AS n FROM superagent_attempts WHERE task_id=?", (task_id,),
+            ).fetchone()["n"]
+            attempt_no = max(int(previous_no or 0), int(row["attempts"])) + 1
             attempt_id = new_superagent_attempt_id()
             session_id = f"sagexec_{task_id}_{attempt_no}"
             conn.execute(
                 "UPDATE superagent_tasks SET status=?, phase=?, active_attempt_id=?, "
-                "executor_session_id=?, version=version+1, updated_at=? WHERE id=? AND status=?",
-                (TASK_RUNNING, "preparing", attempt_id, session_id, now, task_id, TASK_QUEUED),
+                "executor_session_id=?, attempts=?, started_at=COALESCE(NULLIF(started_at,''),?), "
+                "version=version+1, updated_at=? WHERE id=? AND status=?",
+                (TASK_RUNNING, "preparing", attempt_id, session_id, attempt_no, now, now, task_id, TASK_QUEUED),
             )
             cur = conn.execute(
                 "SELECT changes() AS n"
@@ -491,18 +537,12 @@ class SuperagentRepository:
         return [_attempt(r) for r in rows]
 
     def update_attempt(self, attempt_id: str, **fields: Any) -> bool:
+        if "checkpoint" in fields:
+            # 检查点是「走到了哪一步」的断言，只能带着证据经 advance_checkpoint 推进
+            raise ValueError("检查点只能经 advance_checkpoint 推进（必须携带证据回执）")
         unknown = set(fields) - _ATTEMPT_FIELD_WHITELIST
         if unknown:
             raise ValueError(f"不允许更新字段: {sorted(unknown)}")
-        if "checkpoint" in fields:
-            new_ck = fields["checkpoint"]
-            current = self.get_attempt(attempt_id)
-            if current is not None and new_ck != current.checkpoint:
-                order = CHECKPOINT_ORDER
-                if new_ck not in order:
-                    raise ValueError(f"未知检查点: {new_ck}")
-                if current.checkpoint in order and order.index(new_ck) < order.index(current.checkpoint):
-                    raise ValueError("检查点只能向前推进")
         assignments = [f"{name}=?" for name in fields]
         assignments.append("updated_at=?")
         params = [*fields.values(), utc_now_iso(), attempt_id]
@@ -512,6 +552,62 @@ class SuperagentRepository:
                 params,
             )
             return cur.rowcount == 1
+
+    def advance_checkpoint(self, attempt_id: str, checkpoint: str, *, evidence: dict[str, Any],
+                           **fields: Any) -> bool:
+        """推进检查点并写入证据回执；两者同一事务，缺一不可。
+
+        - 未知检查点、空证据、倒退 → ``ValueError``，不落库；
+        - 同一检查点可以追加新回执（先通过命令验证、再通过月报回放）；
+        - ``head_sha`` 等列由调用方显式传入。
+        返回 False 表示 attempt 行已不存在（此时不写回执）。
+        """
+        if checkpoint not in CHECKPOINT_ORDER:
+            raise ValueError(f"未知检查点: {checkpoint}")
+        if not isinstance(evidence, dict) or not evidence:
+            raise ValueError(f"推进检查点必须携带证据: {checkpoint}")
+        unknown = set(fields) - _ATTEMPT_FIELD_WHITELIST
+        if unknown:
+            raise ValueError(f"不允许更新字段: {sorted(unknown)}")
+        current = self.get_attempt(attempt_id)
+        if current is not None and checkpoint != current.checkpoint:
+            order = CHECKPOINT_ORDER
+            if current.checkpoint in order and order.index(checkpoint) < order.index(current.checkpoint):
+                raise ValueError("检查点只能向前推进")
+        canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                               default=str)
+        if len(canonical) > RECEIPT_EVIDENCE_MAX_CHARS:
+            raise ValueError(f"证据过大: {len(canonical)} > {RECEIPT_EVIDENCE_MAX_CHARS}")
+        columns = {**fields, "checkpoint": checkpoint}
+        now = utc_now_iso()
+        assignments = [f"{name}=?" for name in columns]
+        assignments.append("updated_at=?")
+        params = [*columns.values(), now, attempt_id]
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE superagent_attempts SET {', '.join(assignments)} WHERE id=?",
+                params,
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO superagent_receipts(task_id, attempt_id, checkpoint, evidence_sha256, "
+                "evidence_json, head_sha, created_at) VALUES(?,?,?,?,?,?,?)",
+                (current.task_id if current is not None else "", attempt_id, checkpoint, digest,
+                 canonical, str(columns.get("head_sha", current.head_sha if current else "")), now),
+            )
+            return True
+
+    def receipts_for_attempt(self, attempt_id: str) -> list[CheckpointReceipt]:
+        conn = self.db.connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM superagent_receipts WHERE attempt_id=? ORDER BY id", (attempt_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [_receipt(r) for r in rows]
 
     def finish_attempt(
         self, attempt_id: str, *, state: str, error_code: str = "",
@@ -535,6 +631,7 @@ class SuperagentRepository:
     def append_input(
         self, *, task_id: str, source: str, external_event_id: str = "",
         actor_id: int = 0, text: str, attachment_refs: str = "[]",
+        request_rework: bool = False,
     ) -> tuple[TaskInput | None, bool]:
         """幂等追加：(source, external_event_id) 唯一；重复返回 (既有, False)。"""
         now = utc_now_iso()
@@ -545,7 +642,22 @@ class SuperagentRepository:
                     (source, external_event_id),
                 ).fetchone()
                 if existing is not None:
+                    if existing["task_id"] != task_id or existing["actor_id"] != actor_id:
+                        raise ConflictError("该请求标识已被使用")
                     return _input(existing), False
+            if request_rework:
+                moved = conn.execute(
+                    "UPDATE superagent_tasks SET status=?, phase='', version=version+1, "
+                    "updated_at=?, error='', result_summary='', run_id='', finished_at='' "
+                    "WHERE id=? AND status IN (?,?) AND pr_state IN ('open','draft') AND pr_number>0",
+                    (TASK_QUEUED, now, task_id, TASK_SUCCEEDED, TASK_AWAITING_REVIEW),
+                )
+                if moved.rowcount != 1:
+                    raise InvalidInputError("只有已交付且 PR 仍在评审中的任务可以返工")
+                conn.execute(
+                    "INSERT INTO superagent_events(task_id, kind, detail, created_at) VALUES(?,?,?,?)",
+                    (task_id, "rework_requested", f"收到返工要求：{text[:120]}", now),
+                )
             input_id = new_superagent_input_id()
             conn.execute(
                 "INSERT INTO superagent_inputs(id, task_id, source, external_event_id, "
@@ -578,14 +690,21 @@ class SuperagentRepository:
             conn.close()
         return [_input(r) for r in rows]
 
-    def mark_inputs_consumed(self, task_id: str, attempt_id: str) -> int:
+    def take_attempt_inputs(self, task_id: str, attempt_id: str) -> list[TaskInput]:
+        """新会话认领待处理意见；上次失败、中断或仍在追问时继承其输入。"""
         with self.db.transaction() as conn:
-            cur = conn.execute(
-                "UPDATE superagent_inputs SET consumed_attempt_id=? "
-                "WHERE task_id=? AND consumed_attempt_id=''",
-                (attempt_id, task_id),
+            conn.execute(
+                "UPDATE superagent_inputs SET consumed_attempt_id=? WHERE task_id=? AND "
+                "(consumed_attempt_id='' OR consumed_attempt_id IN ("
+                "SELECT id FROM superagent_attempts WHERE task_id=? "
+                "AND (state IN ('failed','interrupted') OR error_code='waiting_input')))",
+                (attempt_id, task_id, task_id),
             )
-            return int(cur.rowcount)
+            rows = conn.execute(
+                "SELECT * FROM superagent_inputs WHERE task_id=? AND consumed_attempt_id=? "
+                "ORDER BY created_at, id", (task_id, attempt_id),
+            ).fetchall()
+        return [_input(row) for row in rows]
 
     # ---- 报告 --------------------------------------------------------------------
 
@@ -672,7 +791,7 @@ class SuperagentRepository:
             error="", result_summary="", run_id="", finished_at="",
         )
 
-    def auto_fix_requeue(self, task_id: str, *, max_rounds: int, detail: str) -> bool:
+    def auto_fix_requeue(self, task_id: str, *, max_rounds: int, detail: str, instruction: str) -> bool:
         """P7 有限自动修复入队：仅 succeeded/awaiting_review 且轮次未超预算。
         人工暂停（cancel_requested/cancelled）与非终态天然被状态白名单排除。"""
         now = utc_now_iso()
@@ -687,6 +806,10 @@ class SuperagentRepository:
             )
             if cur.rowcount != 1:
                 return False
+            conn.execute(
+                "INSERT INTO superagent_inputs(id,task_id,source,actor_id,text,created_at) VALUES(?,?,?,?,?,?)",
+                (new_superagent_input_id(), task_id, "webhook", 0, instruction, now),
+            )
             conn.execute(
                 "INSERT INTO superagent_events(task_id, kind, detail, created_at) "
                 "VALUES(?,?,?,?)",

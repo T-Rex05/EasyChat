@@ -155,17 +155,18 @@ async def test_review_and_comment_become_task_inputs(rig) -> None:
     task = service.create_task(user, title="t", requirement="r", idempotency_key="wh-3")
     service.repo.transition_task(task.task_id, from_statuses=frozenset({"queued"}),
                                  to_status="failed", event_kind="failed", event_detail="x")
+    service.repo.update_task_fields(task.task_id, pr_number=7, pr_state="draft")
     base = {"repository": {"full_name": "foo/bar"},
             "pull_request": {"number": 7, "body": f"EasyChat-Superagent-Task: {task.task_id}"}}
     _ingest(hooks, "pull_request_review",
             {**base, "action": "submitted",
-             "review": {"state": "changes_requested", "body": "请补测试"},
+             "review": {"state": "changes_requested", "body": "请补测试", "author_association": "MEMBER"},
              "sender": {"login": "rev", "type": "User"}},
             delivery_id="d-r1")
     _ingest(hooks, "issue_comment",
             {**base, "action": "created",
              "issue": {"number": 7},
-             "comment": {"body": "顺手升级依赖"},
+             "comment": {"body": "顺手升级依赖", "author_association": "OWNER"},
              "sender": {"login": "dev", "type": "User"}},
             delivery_id="d-c1")
     _drain_with(hooks, queue)
@@ -213,7 +214,8 @@ async def test_check_run_failure_on_known_head_reports(rig) -> None:
     claimed_task, attempt = claimed
     from backend.modules.superagent.contracts import CK_PUSHED
 
-    service.repo.update_attempt(attempt.attempt_id, head_sha="e" * 40, checkpoint=CK_PUSHED)
+    service.repo.update_task_fields(claimed_task.task_id, pr_number=12, pr_state="draft")
+    service.repo.advance_checkpoint(attempt.attempt_id, CK_PUSHED, head_sha="e" * 40, evidence={"head_sha": "e" * 40, "remote_head_sha": "e" * 40})
     _ingest(hooks, "check_run",
             {"action": "completed", "repository": {"full_name": "foo/bar"},
              "check_run": {"name": "pytest", "conclusion": "failure", "head_sha": "e" * 40},
@@ -240,6 +242,38 @@ def _drain_with(hooks: WebhookService, queue: JobQueue) -> list[str]:
     return results
 
 
+async def test_github_actions_check_targets_the_published_pr(rig):
+    _, service, hooks, queue, _, user, _ = await _env(rig)
+    task = service.create_task(user, title="t", requirement="r", idempotency_key="github-shape")
+    _, attempt = service.repo.claim_next_task()
+    head = "a" * 40
+    service.repo.update_attempt(attempt.attempt_id, head_sha=head, remote_head_sha=head)
+    service.repo.update_task_fields(task.task_id, pr_number=17, pr_state="draft")
+    _ingest(hooks, "check_run", {
+        "action": "completed", "repository": {"full_name": "FOO/bar"},
+        "sender": {"login": "github-actions[bot]", "type": "Bot"},
+        "check_run": {"name": "pytest", "conclusion": "failure", "head_sha": head,
+                      "pull_requests": [{"number": 17}]},
+    }, delivery_id="check-from-actions")
+    assert _drain_with(hooks, queue) == ["ci_failure_reported"]
+    assert any("pytest" in report.summary for report in service.repo.reports_for_task(task.task_id))
+
+
+async def test_published_pr_identity_survives_copied_body_and_delayed_events(rig):
+    _, service, hooks, queue, _, user, _ = await _env(rig)
+    task = service.create_task(user, title="t", requirement="r", idempotency_key="pr-identity")
+    service.repo.update_task_fields(task.task_id, pr_number=18, pr_state="draft")
+    marker = f"EasyChat-Superagent-Task: {task.task_id}"
+    _ingest(hooks, "pull_request", _pr_payload(action="closed", number=19, body=marker),
+            delivery_id="different-pr")
+    assert _drain_with(hooks, queue) == ["no_task"]
+    _ingest(hooks, "pull_request", _pr_payload(action="closed", number=18, merged=True),
+            delivery_id="actual-merge")
+    _ingest(hooks, "pull_request", _pr_payload(action="synchronize", number=18), delivery_id="late-sync")
+    _drain_with(hooks, queue)
+    assert service.task(task.task_id).pr_state == "merged"
+
+
 async def test_auto_fix_requeues_terminal_task_when_enabled(rig) -> None:
     """P7：开关开启，CI 失败把已发布成功任务重新入队（轮次+1、修复输入注入、原任务分支复用）。"""
     from backend.modules.delivery.contracts import DeliveryTarget
@@ -256,7 +290,8 @@ async def test_auto_fix_requeues_terminal_task_when_enabled(rig) -> None:
     _t, attempt = claimed
     from backend.modules.superagent.contracts import CK_PUSHED
 
-    service.repo.update_attempt(attempt.attempt_id, head_sha="f" * 40, checkpoint=CK_PUSHED)
+    service.repo.update_task_fields(task.task_id, pr_number=13, pr_state="draft")
+    service.repo.advance_checkpoint(attempt.attempt_id, CK_PUSHED, head_sha="f" * 40, evidence={"head_sha": "f" * 40, "remote_head_sha": "f" * 40})
     service.repo.transition_task(task.task_id, from_statuses={"running"}, to_status="succeeded")
     _ingest(hooks, "check_run",
             {"action": "completed", "repository": {"full_name": "foo/bar"},
@@ -294,10 +329,11 @@ async def test_auto_fix_budget_exhausted_blocks(rig) -> None:
     task, attempt = claimed  # type: ignore[misc]
     from backend.modules.superagent.contracts import CK_PUSHED
 
-    service.repo.update_attempt(attempt.attempt_id, head_sha="g" * 40, checkpoint=CK_PUSHED)
+    service.repo.update_task_fields(task.task_id, pr_number=14, pr_state="draft")
+    service.repo.advance_checkpoint(attempt.attempt_id, CK_PUSHED, head_sha="g" * 40, evidence={"head_sha": "g" * 40, "remote_head_sha": "g" * 40})
     service.repo.transition_task(task.task_id, from_statuses={"running"}, to_status="succeeded")
     # 预支一轮：模拟预算已用完
-    service.repo.auto_fix_requeue(task.task_id, max_rounds=1, detail="第 1 轮")
+    service.repo.auto_fix_requeue(task.task_id, max_rounds=1, detail="第 1 轮", instruction="修复检查")
     service.repo.transition_task(task.task_id, from_statuses={"queued"}, to_status="succeeded")
     _ingest(hooks, "check_run",
             {"action": "completed", "repository": {"full_name": "foo/bar"},
@@ -322,7 +358,8 @@ async def test_auto_fix_skips_human_paused(rig) -> None:
     task, attempt = claimed  # type: ignore[misc]
     from backend.modules.superagent.contracts import CK_PUSHED
 
-    service.repo.update_attempt(attempt.attempt_id, head_sha="h" * 40, checkpoint=CK_PUSHED)
+    service.repo.update_task_fields(task.task_id, pr_number=15, pr_state="draft")
+    service.repo.advance_checkpoint(attempt.attempt_id, CK_PUSHED, head_sha="h" * 40, evidence={"head_sha": "h" * 40, "remote_head_sha": "h" * 40})
     service.repo.transition_task(task.task_id, from_statuses={"running"},
                                  to_status="cancel_requested")
     _ingest(hooks, "check_run",
