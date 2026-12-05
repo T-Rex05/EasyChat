@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any, AsyncIterator
 
-from backend.modules.assistant.contracts import RunCommand, RunEvent, RunReceipt
+from backend.modules.assistant.contracts import LEGACY_THREAD_RE, RunCommand, RunEvent, RunReceipt
 from backend.modules.assistant.dispatcher import RunDispatcher
 from backend.modules.assistant.events import EventBus
 from backend.modules.assistant.repository import (
@@ -17,7 +17,7 @@ from backend.modules.assistant.repository import (
 )
 from backend.platform.sqlite import Database, utc_now_iso
 from backend.shared.context import Principal
-from backend.shared.errors import BusyError, InvalidInputError, NotFoundError
+from backend.shared.errors import BusyError, CapabilityUnavailableError, InvalidInputError, NotFoundError
 
 DEFAULT_WAIT_CAPACITY = 32
 
@@ -34,6 +34,7 @@ class AssistantService:
         profiles: Any = None,
         memory: Any = None,
         wait_capacity: int = DEFAULT_WAIT_CAPACITY,
+        approvals: Any | None = None,
     ) -> None:
         self.db = db
         self.repo = AssistantRepository(db)
@@ -45,6 +46,7 @@ class AssistantService:
         )
         self.access = access
         self.wait_capacity = wait_capacity
+        self.approvals = approvals
 
     # ---- 生命周期 ------------------------------------------------------------------
 
@@ -110,7 +112,13 @@ class AssistantService:
             channel_account_id=channel_account_id, title=title[:60],
         )
 
+    def require_chat_access(self, principal: Principal) -> Principal:
+        principal = self.access.validate_principal(principal)
+        self.access.require_permission(principal, "chat.use")
+        return principal
+
     async def list_sessions(self, principal: Principal, limit: int = 50, offset: int = 0) -> list[dict]:
+        principal = self.require_chat_access(principal)
         return self.repo.list_sessions(principal.user_id, limit=limit, offset=offset)
 
     async def get_session(self, principal: Principal, session_id: str) -> dict | None:
@@ -122,13 +130,14 @@ class AssistantService:
 
     async def session_messages(self, principal: Principal, session_id: str) -> list[dict]:
         """UI 投影消息（仅 owner；投影不是模型历史）。"""
+        principal = self.require_chat_access(principal)
         session = self.repo.get_session(session_id, owner_id=principal.user_id)
         conn = self.db.connect()
         try:
             rows = conn.execute(
                 "SELECT id, run_id, role, content, status, created_at FROM conversations "
-                "WHERE session_id=? ORDER BY id",
-                (session["id"],),
+                "WHERE session_id=? AND owner_id=? ORDER BY id",
+                (session["id"], principal.user_id),
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
@@ -172,8 +181,7 @@ class AssistantService:
     # ---- 提交 ------------------------------------------------------------------
 
     async def submit(self, command: RunCommand) -> RunReceipt:
-        principal = self.access.validate_principal(command.principal)
-        self.access.require_permission(principal, "chat.use")
+        principal = self.require_chat_access(command.principal)
 
         session = self.repo.get_session(command.session_id, owner_id=principal.user_id)
         if not session["active"]:
@@ -230,6 +238,7 @@ class AssistantService:
 
     def iter_events(self, principal: Principal, run_id: str, after_seq: int = 0) -> AsyncIterator[RunEvent]:
         """订阅 run 事件流（owner 校验后）。注意与 self.events(EventBus) 属性区分。"""
+        principal = self.require_chat_access(principal)
         run = self._require_run_access(principal, run_id)
         return self.events.subscribe(principal, int(run["owner_id"]), run_id, after_seq=after_seq)
 
@@ -238,7 +247,49 @@ class AssistantService:
         status = await self.dispatcher.request_cancel(run_id)
         return status in (RUN_CANCELLED, "cancel_requested")
 
+    # ---- 命令执行审批 ---------------------------------------------------------------
+
+    def _approval_session_id(self, principal: Principal, thread_id: str) -> str:
+        """审批端点的 thread_id 解析：与会话归属校验一致，但不创建会话。"""
+        principal = self.require_chat_access(principal)
+        if not thread_id:
+            raise InvalidInputError("缺少 thread_id")
+        if thread_id.startswith("wx_"):
+            raise InvalidInputError("微信会话请走渠道入口")
+        if thread_id.startswith("sess_"):
+            self.repo.get_session(thread_id, owner_id=principal.user_id)  # 归属校验
+            return thread_id
+        if LEGACY_THREAD_RE.match(thread_id):
+            existing = self.repo.find_session_by_external_chat(principal.user_id, thread_id, source="web")
+            if existing is None:
+                raise NotFoundError(f"会话不存在: {thread_id}")
+            return str(existing["id"])
+        raise InvalidInputError(f"无法识别的 thread_id 格式: {thread_id[:40]}")
+
+    def pending_approval(self, principal: Principal, thread_id: str) -> dict[str, Any]:
+        """会话当前待决议的命令审批（页面切换后恢复审批卡片）。"""
+        principal = self.require_chat_access(principal)
+        session_id = self._approval_session_id(principal, thread_id)
+        request = self.approvals.pending_for_session(principal.user_id, session_id) if self.approvals else None
+        if request is None:
+            return {"pending": False, "thread_id": thread_id}
+        return {"pending": True, "thread_id": thread_id, **request.public()}
+
+    def resolve_approval(self, principal: Principal, *, thread_id: str, approval_id: str,
+                         decision: str) -> dict[str, Any]:
+        """由 run 的 owner 决议。身份来自认证后的 Principal，不来自请求体。"""
+        principal = self.require_chat_access(principal)
+        session_id = self._approval_session_id(principal, thread_id)
+        if self.approvals is None:
+            raise CapabilityUnavailableError("命令审批未启用（EASYCHAT_EXEC_APPROVAL_ENABLED）")
+        self.approvals.resolve(
+            owner_id=principal.user_id, approval_id=approval_id, decision=decision,
+            session_id=session_id,
+        )
+        return {"ok": True, "approval_id": approval_id, "decision": decision}
+
     async def run_status(self, principal: Principal, run_id: str) -> dict:
+        principal = self.require_chat_access(principal)
         run = self._require_run_access(principal, run_id)
         return {
             "run_id": str(run["id"]),
@@ -252,6 +303,7 @@ class AssistantService:
     # ---- 历史投影 ------------------------------------------------------------------
 
     async def rename_session(self, principal: Principal, session_id: str, title: str) -> None:
+        principal = self.require_chat_access(principal)
         session = self.repo.get_session(session_id, owner_id=principal.user_id)
         with self.db.transaction() as conn:
             conn.execute("UPDATE sessions SET title=?, updated_at=? WHERE id=?",
@@ -259,8 +311,10 @@ class AssistantService:
 
     async def delete_session(self, principal: Principal, session_id: str) -> None:
         """停用会话（active=0，保留数据）；投影行按旧语义标删除。"""
+        principal = self.require_chat_access(principal)
         session = self.repo.get_session(session_id, owner_id=principal.user_id)
         now = utc_now_iso()
         with self.db.transaction() as conn:
             conn.execute("UPDATE sessions SET active=0, updated_at=? WHERE id=?", (now, session["id"]))
-            conn.execute("UPDATE conversations SET status=0, updated_at=? WHERE session_id=?", (now, session["id"]))
+            conn.execute("UPDATE conversations SET status=0, updated_at=? WHERE session_id=? AND owner_id=?",
+                         (now, session["id"], principal.user_id))

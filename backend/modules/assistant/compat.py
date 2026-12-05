@@ -1,13 +1,20 @@
-"""assistant 旧 HTTP 兼容：上传复用 files；反馈和执行审批返回明确能力状态。"""
+"""assistant 旧 HTTP 兼容：上传复用 files；执行审批转给 Assistant；已移除的反馈接口返回明确能力状态。"""
 from __future__ import annotations
 
 import base64
 from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Header, UploadFile
+from pydantic import BaseModel
 
 from backend.modules.files.contracts import DEFAULT_MAX_ATTACHMENTS, REF_ATTACHMENT, SaveMetadata
 from backend.shared.errors import CapabilityUnavailableError, InvalidInputError, UnauthenticatedError
+
+
+class ExecApprovalBody(BaseModel):
+    thread_id: str
+    approval_id: str
+    decision: str  # allow-once / allow-session / deny；合法性由审批闸门校验
 
 
 def build_assistant_compat_router(authenticate: Any, assistant: Any = None, file_service: Any = None) -> APIRouter:
@@ -80,12 +87,24 @@ def build_assistant_compat_router(authenticate: Any, assistant: Any = None, file
     @router.get("/chat/exec-approval/pending")
     async def pending_approval(thread_id: str = "",
                                authorization: Annotated[str | None, Header()] = None):
-        _require(authorization)
-        return {"pending": False, "thread_id": thread_id}
+        principal = _require(authorization)
+        if not thread_id or assistant is None:
+            return {"pending": False, "thread_id": thread_id}
+        try:
+            return assistant.pending_approval(principal, thread_id)
+        except CapabilityUnavailableError:
+            # 模块未就绪（如未启用 Hermes）：没有可审批的东西，对前端等同于「无待办」
+            return {"pending": False, "thread_id": thread_id}
 
     @router.post("/chat/exec-approval")
-    async def resolve_approval(authorization: Annotated[str | None, Header()] = None):
-        _require(authorization)
-        raise CapabilityUnavailableError("新架构不在 Web 进程执行宿主机命令")
+    async def resolve_approval(body: ExecApprovalBody,
+                               authorization: Annotated[str | None, Header()] = None):
+        principal = _require(authorization)
+        if assistant is None:
+            raise CapabilityUnavailableError("命令审批服务未就绪")
+        return assistant.resolve_approval(
+            principal, thread_id=body.thread_id, approval_id=body.approval_id,
+            decision=body.decision,
+        )
 
     return router

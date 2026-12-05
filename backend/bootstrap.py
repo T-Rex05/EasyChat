@@ -58,6 +58,8 @@ class ModuleRegistry:
     superagent_worker: Any | None = None
     superagent_webhooks: Any | None = None  # GitHub 回流（T7）
     mcp: Any | None = None  # P4：MCP 配置服务
+    research: Any | None = None  # 近期研究与热榜（方案 2026-11-23，默认关闭）
+    research_worker: Any | None = None
     job_queue: Any | None = None  # 共享 JobQueue（run 终态/调度/投递 worker）
 
 
@@ -167,13 +169,79 @@ async def run_startup(registry: ModuleRegistry) -> None:
             registry.inbox, registry.job_queue, LinkEnricher()
         )
 
+    # 3.5) 研究历史始终按 owner 开放；采集开关只控制新任务和 worker。
+    if registry.access is not None:
+        from backend.modules.research.api import ResearchService, make_engine_runner
+        from backend.modules.research.contracts import EngineUnavailableError
+
+        raw_sources = str(registry.settings.research_allowed_sources or "").strip()
+        allowed_sources = tuple(s.strip() for s in raw_sources.split(",") if s.strip()) if raw_sources else None
+        engine_root = str(registry.settings.research_cn_root or "")
+        runner = None
+        if registry.settings.research_enabled:
+            try:
+                runner = make_engine_runner(
+                    engine_root=engine_root,
+                    upstream_root=(
+                        registry.settings.research_upstream_root
+                        if registry.settings.research_upstream_enabled else ""
+                    ),
+                    upstream_python=str(registry.settings.research_upstream_python or ""),
+                )
+            except EngineUnavailableError as exc:
+                logger.warning("research 引擎不可用：%s", exc)
+        research_generator = None
+        if runner is not None and registry.models is not None:
+            from backend.integrations.llm import OpenAICompatibleTextGenerator
+
+            research_generator = OpenAICompatibleTextGenerator(
+                models=registry.models, usage=registry.usage
+            )
+        registry.research = ResearchService(
+            db, access=registry.access, files=registry.files,
+            queue=registry.job_queue, delivery=registry.delivery,
+            channels=registry.channels, generator=research_generator,
+            runner=runner, enabled=registry.settings.research_enabled,
+            upstream_enabled=bool(runner and runner.upstream_script),
+            allowed_sources=allowed_sources,
+            run_timeout=float(registry.settings.research_run_timeout),
+            max_concurrent=int(registry.settings.research_max_concurrent),
+            max_per_user=int(registry.settings.research_max_per_user),
+            daily_limit=int(registry.settings.research_daily_limit),
+            timezone_name=registry.settings.project_timezone,
+            public_base_url=str(registry.settings.public_base_url or ""),
+        )
+        if runner is not None:
+            from backend.modules.research.worker import ResearchWorker
+
+            registry.research_worker = ResearchWorker(
+                registry.research, registry.job_queue,
+                artifacts_dir=registry.settings.artifacts_dir,
+                max_concurrent=int(registry.settings.research_max_concurrent),
+            )
+
     # 4) runtime（Hermes 构造/工具基座，不启动 run worker）
+    hermes_home = getattr(registry.runtime, "hermes_home", registry.settings.artifacts_dir / "hermes")
     if registry.runtime is None and registry.settings.hermes_enabled:
+        from backend.runtime.approvals import ApprovalBroker
         from backend.runtime.hermes.adapter import HermesRuntimeAdapter
 
+        # 审批闸门：仅在显式启用时构造；不构造 = 运行时对需审批命令一律拒绝
+        approvals = None
+        if registry.settings.exec_approval_enabled:
+            approvals = ApprovalBroker(timeout_seconds=registry.settings.exec_approval_timeout_seconds)
+            logger.warning(
+                "命令执行审批已启用：Web run 中需确认的命令将等待本人决议，%s 秒无答复即拒绝",
+                registry.settings.exec_approval_timeout_seconds,
+            )
+        if not registry.settings.terminal_boundary_enforced:
+            logger.warning("终端工作区边界守卫已关闭（EASYCHAT_TERMINAL_BOUNDARY=off）")
         registry.runtime = HermesRuntimeAdapter(
-            hermes_home=registry.settings.artifacts_dir / "hermes",
+            hermes_home=hermes_home,
             usage=registry.usage, models=registry.models,
+            approvals=approvals,
+            boundary_enforced=registry.settings.terminal_boundary_enforced,
+            trusted_roots=registry.settings.terminal_trusted_roots,
         )
         await registry.runtime.startup()
 
@@ -226,6 +294,7 @@ async def run_startup(registry: ModuleRegistry) -> None:
             on_run_finished=_make_run_finished(registry),
             profiles=registry.profiles,
             memory=registry.memory,
+            approvals=getattr(registry.runtime, "approvals", None),
         )
 
     # 7) 投递/调度先装配：渠道发送器用 provider 延迟解析，避免先构造渠道再回填。
@@ -273,14 +342,22 @@ async def run_startup(registry: ModuleRegistry) -> None:
             ),
         )
         registry.delivery_worker = DeliveryWorker(registry.delivery)
+        # 研究装配早于 delivery（3.5 < 本块）：显式回填投递引用
+        if registry.research is not None:
+            registry.research.delivery = registry.delivery
         registry.scheduling = SchedulingService(
             db, delivery=registry.delivery, access=registry.access,
             timezone_name=registry.settings.project_timezone,
             queue=registry.job_queue,
             # 简报不依赖微信绑定：邮箱目标同样可以创建/发送。
             briefing_enabled=bool(registry.profiles and registry.job_queue),
+            # 周期研究（research 块 3.5 装配在前，直接传引用）
+            research=registry.research,
         )
         registry.scheduler = Scheduler(registry.scheduling)
+        # 周期研究发布前的计划状态复查（验收 3）：窄回调避免跨模块读表
+        if registry.research is not None:
+            registry.research.plan_state_checker = registry.scheduling.research_plan_state
 
         # 简报服务：模板兜底；LLM 只做受控润色，失败不影响投递。
         if registry.profiles is not None and registry.job_queue is not None:
@@ -329,6 +406,7 @@ async def run_startup(registry: ModuleRegistry) -> None:
             ledger=registry.ledger,
             scheduling=registry.scheduling,
             inbox=registry.inbox,
+            research=registry.research,
             superagent=(
                 _make_superagent_intake(registry.superagent)
                 if registry.superagent is not None else None
@@ -381,6 +459,9 @@ async def run_startup(registry: ModuleRegistry) -> None:
             if registry.channels is not None:
                 registry.assistant.set_source_for_session(
                     registry.channels.source_route_for_session
+                )
+                registry.assistant.dispatcher.wechat_digest_context = (
+                    registry.channels.make_digest_context(registry.delivery)
                 )
             elif registry.superagent is not None:
                 registry.assistant.set_source_for_session(lambda session_id: None)
@@ -436,7 +517,15 @@ async def run_startup(registry: ModuleRegistry) -> None:
     if registry.runtime is not None:
         from backend.bootstrap_tools import extra_tools
 
-        registered = registry.runtime.register_extra_tools(extra_tools(registry))
+        project_tools = extra_tools(registry)
+        if registry.settings.code_mode_enabled and registry.assistant is not None:
+            from backend.tools.business.query_code import BusinessQueryCode
+
+            queries = BusinessQueryCode(project_tools, registry.access)
+            if queries.tools:
+                project_tools.append(queries.as_tool())
+                registry.assistant.dispatcher.query_code_instructions = queries.instructions_for
+        registered = registry.runtime.register_extra_tools(project_tools)
         logger.info("额外业务工具注册数: %s", registered)
 
     # 11) 启动 assistant worker（此后才允许 finish run）
@@ -456,6 +545,8 @@ async def run_startup(registry: ModuleRegistry) -> None:
         await registry.briefing_worker.start()
     if registry.inbox_worker is not None:
         await registry.inbox_worker.start()
+    if registry.research_worker is not None:
+        await registry.research_worker.start()
     if registry.superagent_worker is not None:
         await registry.superagent_worker.start()
     if registry.scheduler is not None:
@@ -463,6 +554,15 @@ async def run_startup(registry: ModuleRegistry) -> None:
 
     # 13) 最后启动渠道监听，保证入站消息看到的依赖全部就绪
     if registry.channels is not None:
+        # 研究服务晚于渠道装配完成绑定（微信回执目标解析需要 channels）
+        if registry.research is not None:
+            registry.research.channels = registry.channels
+        # 三轮验收 1：投递发送前归属复核——真实 ChannelService 的
+        # binding_owner_of 作为探针（解绑/改派后停止发送）
+        if registry.delivery is not None:
+            registry.delivery.binding_owner_checker = (
+                lambda: registry.channels.binding_owner_of
+            )
         await registry.channels.start_listeners()
 
     # 14) 技能/学习（依赖 assistant 消息与 memory）
@@ -503,7 +603,7 @@ async def run_startup(registry: ModuleRegistry) -> None:
         registry.mcp = McpService(
             db, access=registry.access,
             encryption_secret=registry.settings.encryption_secret,
-            adapter=McpAdapter(),
+            adapter=McpAdapter(hermes_home=hermes_home),
         )
         try:
             registry.mcp.register_enabled()
@@ -763,6 +863,12 @@ async def run_shutdown(registry: ModuleRegistry) -> None:
         registry.inbox_worker = None
     if registry.inbox is not None:
         registry.inbox = None
+    if registry.research_worker is not None:
+        # 停 worker 同时终止在管采集子进程（方案：正常 shutdown 也清理进程）
+        await registry.research_worker.stop()
+        registry.research_worker = None
+    if registry.research is not None:
+        registry.research = None
     if registry.superagent_worker is not None:
         await registry.superagent_worker.stop()
         registry.superagent_worker = None
@@ -794,3 +900,5 @@ async def run_shutdown(registry: ModuleRegistry) -> None:
     registry.access = None
     registry.models = None
     registry.usage = None
+    registry.files = None
+    registry.mcp = None

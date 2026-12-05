@@ -10,6 +10,34 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+DEFAULT_EXEC_APPROVAL_TIMEOUT_SECONDS = 120.0
+EXEC_APPROVAL_TIMEOUT_MIN_SECONDS = 10.0
+EXEC_APPROVAL_TIMEOUT_MAX_SECONDS = 900.0
+
+
+def _approval_timeout_seconds(raw: str) -> float:
+    """EASYCHAT_EXEC_APPROVAL_TIMEOUT：10–900 内的有限秒数；留空取默认，非法值在启动期报错。"""
+    text = (raw or "").strip()
+    if not text:
+        return DEFAULT_EXEC_APPROVAL_TIMEOUT_SECONDS
+    try:
+        value = float(text)
+    except ValueError:
+        raise ValueError(f"EASYCHAT_EXEC_APPROVAL_TIMEOUT 必须是数字秒: {raw!r}") from None
+    if not EXEC_APPROVAL_TIMEOUT_MIN_SECONDS <= value <= EXEC_APPROVAL_TIMEOUT_MAX_SECONDS:
+        raise ValueError(
+            f"EASYCHAT_EXEC_APPROVAL_TIMEOUT 必须在 {EXEC_APPROVAL_TIMEOUT_MIN_SECONDS:g} 到 "
+            f"{EXEC_APPROVAL_TIMEOUT_MAX_SECONDS:g} 秒之间: {raw!r}")
+    return value
+
+
+def _trusted_roots(raw: str) -> tuple[str, ...]:
+    """EASYCHAT_TERMINAL_TRUSTED_ROOTS：os.pathsep 分隔的目录列表。"""
+    import os
+
+    return tuple(item.strip() for item in raw.split(os.pathsep) if item.strip())
+
+
 @dataclass(frozen=True, slots=True)
 class AppSettings:
     """应用配置。测试与部署都通过显式构造。"""
@@ -43,8 +71,35 @@ class AppSettings:
     auth_rate_limit_enabled: bool = False
     # 是否在启动时构造真实 Hermes Runtime（默认关闭，便于无模型的最小启动）
     hermes_enabled: bool = False
+    # 近期研究与热榜（方案 2026-11-23）：默认关闭；引擎目录/来源清单/限额
+    # 由部署显式配置，详见 third_party/last30days-cn/UPSTREAM.md
+    research_enabled: bool = False
+    research_cn_root: str = ""
+    research_allowed_sources: str = ""
+    research_run_timeout: float = 180.0
+    research_max_concurrent: int = 2
+    research_max_per_user: int = 1
+    research_daily_limit: int = 10
+    # 公共访问基址（微信回信中的 Web 入口拼接：报告下载、研究详情等）；
+    # 空值 = 回信只给任务/文件 ID 不产假链接
+    public_base_url: str = ""
+    # 第二阶段海外桥接（方案 2026-11-23）：默认关闭；原版分发
+    # third_party/last30days @ 64b1f00，凭据仍走 AES-GCM 不进环境白名单
+    research_upstream_enabled: bool = False
+    research_upstream_root: str = ""
+    research_upstream_python: str = ""
     # 额外部署参数（各能力 Adapter 自行读取所需键）
     extra: Mapping[str, Any] = field(default_factory=dict)
+    code_mode_enabled: bool = False
+    # 命令执行审批：有人值守（Web）的 run 可由本人在前端决议需确认的命令。
+    # 默认关闭——关闭时需确认的命令一律拒绝；等待超过 exec_approval_timeout_seconds 也拒绝。
+    exec_approval_enabled: bool = False
+    exec_approval_timeout_seconds: float = DEFAULT_EXEC_APPROVAL_TIMEOUT_SECONDS
+    # 终端工作区边界守卫：默认开启。关闭（EASYCHAT_TERMINAL_BOUNDARY=off）后，
+    # 越出会话工作区或要求提权的命令不再被拦截。
+    terminal_boundary_enforced: bool = True
+    # 额外允许被绝对路径引用的目录（os.pathsep 分隔）；Windows 的系统程序目录自动受信
+    terminal_trusted_roots: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.data_db_path:
@@ -98,5 +153,22 @@ def settings_from_environment() -> AppSettings:
         jwt_secret=os.environ.get("EASYCHAT_JWT_SECRET", ""),
         github_webhook_secret=os.environ.get("EASYCHAT_GITHUB_WEBHOOK_SECRET", ""),
         hermes_enabled=flag("EASYCHAT_HERMES_ENABLED"),
+        code_mode_enabled=flag("EASYCHAT_CODE_MODE_ENABLED"),
+        exec_approval_enabled=flag("EASYCHAT_EXEC_APPROVAL_ENABLED"),
+        exec_approval_timeout_seconds=_approval_timeout_seconds(
+            os.environ.get("EASYCHAT_EXEC_APPROVAL_TIMEOUT", "")),
+        terminal_boundary_enforced=not off_flag("EASYCHAT_TERMINAL_BOUNDARY"),
+        terminal_trusted_roots=_trusted_roots(os.environ.get("EASYCHAT_TERMINAL_TRUSTED_ROOTS", "")),
         auth_rate_limit_enabled=not off_flag("EASYCHAT_AUTH_RATE_LIMIT"),
+        research_enabled=flag("EASYCHAT_RESEARCH_ENABLED"),
+        research_cn_root=os.environ.get("EASYCHAT_RESEARCH_CN_ROOT", ""),
+        research_allowed_sources=os.environ.get("EASYCHAT_RESEARCH_ALLOWED_SOURCES", ""),
+        research_run_timeout=float(os.environ.get("EASYCHAT_RESEARCH_RUN_TIMEOUT", "180")),
+        research_max_concurrent=int(os.environ.get("EASYCHAT_RESEARCH_MAX_CONCURRENT", "2")),
+        research_max_per_user=int(os.environ.get("EASYCHAT_RESEARCH_MAX_PER_USER", "1")),
+        research_daily_limit=int(os.environ.get("EASYCHAT_RESEARCH_DAILY_LIMIT", "10")),
+        public_base_url=os.environ.get("EASYCHAT_PUBLIC_BASE_URL", ""),
+        research_upstream_enabled=flag("EASYCHAT_RESEARCH_UPSTREAM_ENABLED"),
+        research_upstream_root=os.environ.get("EASYCHAT_RESEARCH_UPSTREAM_ROOT", ""),
+        research_upstream_python=os.environ.get("EASYCHAT_RESEARCH_UPSTREAM_PYTHON", ""),
     )

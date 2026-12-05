@@ -2,10 +2,14 @@
 
 Web/微信/定时任务都构造 RunCommand 提交；渠道只处理协议与显示/投递。
 """
+import re
 from dataclasses import dataclass
 from typing import Mapping
 
 from backend.shared.context import Principal
+
+# 旧版 Web thread_id：<owner_id>_<external_chat_id>（迁移前的会话标识，仍在兼容解析）
+LEGACY_THREAD_RE = re.compile(r"^\d+_\d+$")
 
 
 @dataclass(frozen=True, slots=True)

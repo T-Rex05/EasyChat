@@ -57,9 +57,11 @@ class RunDispatcher:
         # 由 bootstrap 晚绑定（channels 装配后）：session → 渠道来源标识；
         # ToolContext 携带后业务工具可固定任务回执目标。
         self.source_for_session: Callable[[str], dict[str, str] | None] | None = None
+        self.wechat_digest_context: Callable[[int, str, str, str], str] | None = None
         # bootstrap 晚绑定（P4）：principal → 已启用且对其可见的 MCP 工具组名，
         # 逐 run 并入 allowed_tools；audience 门控在服务层完成。
         self.mcp_grantor: Callable[[Any], tuple[str, ...]] | None = None
+        self.query_code_instructions: Callable[[Any], str] | None = None
         self.poll_interval = poll_interval
         self._task: asyncio.Task | None = None
         self._stopping = False
@@ -209,6 +211,7 @@ class RunDispatcher:
             channel_account_id=request.context.channel_account_id,
             source_ref=str(source_extra.get("external_user_id") or ""),
             source_chat_id=str(source_extra.get("external_chat_id") or ""),
+            user_text=request.text,
         )
         token = set_current(tool_context)
         final_status = RUN_FAILED
@@ -219,13 +222,18 @@ class RunDispatcher:
                 if run_id in self._cancel_flags:
                     await self.request_cancel(run_id)  # 确保runtime已收到取消
                 if event.kind == "token":
-                    self.events.publish(run_id, "token", dict(event.payload))
-                elif event.kind == "thinking":
-                    self.events.publish(run_id, "thinking", dict(event.payload))
+                    # A null delta closes the current text segment before a tool call.
+                    if event.payload.get("text") is None:
+                        self.events.flush_token(run_id)
+                    else:
+                        self.events.publish(run_id, "token", dict(event.payload))
                 elif event.kind == "tool_started":
                     self.events.publish(run_id, "tool_started", dict(event.payload))
                 elif event.kind == "tool_finished":
                     self.events.publish(run_id, "tool_finished", dict(event.payload))
+                elif event.kind in ("approval_requested", "approval_resolved"):
+                    # 命令审批：有人值守的 run 正等本人决议，必须立刻送达前端
+                    self.events.publish(run_id, event.kind, dict(event.payload))
                 elif event.kind == "completed":
                     final_status = RUN_COMPLETED
                     result = event.payload.get("result", {})
@@ -287,7 +295,7 @@ class RunDispatcher:
             self.events.finish(run_id, "failed", {"error": "终态推进失败（状态竞争）"})
 
     def _build_request(self, run: dict[str, Any]) -> Any:
-        from backend.runtime.contracts import ALWAYS_AVAILABLE_TOOLSET, RuntimeRequest
+        from backend.runtime.contracts import ALWAYS_AVAILABLE_TOOLSET, QUERY_CODE_TOOLSET, RuntimeRequest
         from backend.shared.context import ExecutionContext
 
         owner_id = int(run["owner_id"])
@@ -347,9 +355,21 @@ class RunDispatcher:
             except Exception:  # noqa: BLE001  技能加载失败不阻塞对话
                 logger.exception("技能快照加载失败 owner=%s", owner_id)
 
+        if self.query_code_instructions is not None and source == "wechat":
+            instructions = self.query_code_instructions(principal)
+            if instructions:
+                role_toolsets = (*role_toolsets, QUERY_CODE_TOOLSET)
+                skill_context = "\n\n".join(filter(None, (skill_context, instructions)))
+
         prefix = self._context_prefix(
             owner_id, str(run["id"]), text, attachment_ids, source, timezone_name
         )
+        if source == "wechat" and self.wechat_digest_context is not None:
+            digest = self.wechat_digest_context(
+                owner_id, run["channel_account_scope"], run["client_message_id"], text
+            )
+            if digest:
+                prefix += "\n" + digest
 
         ctx = ExecutionContext(
             run_id=str(run["id"]),
